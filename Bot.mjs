@@ -6,6 +6,8 @@
 //   LEARN : follows every coin that passed the filters, simulates your exit rules on it, learns P(win) from those
 //           and from the bot's own real trades (its mistakes weigh 3x). Once a model is validated on newer data it
 //           trades only coins with P(win) >= WIN_TARGET (0.75). Before that: explore mode (safest coins).
+// v12.1: DAILY SPENDING LIMIT (slider) + ACTIVE HOURS / 24/7 (settings tab). Both are read live from Supabase (bot_learning, key "settings"),
+//        so changing them in the app takes effect within ~1 minute, no restart. Fallback = env vars / defaults below.
 // Needs the Supabase tables bot_observations and bot_learning (same SQL as before). Without them: explore mode only.
 // Run:  npm i @supabase/supabase-js
 //   node Bot.mjs --minutes=345   loop for N minutes (GitHub Actions, 24/7)
@@ -122,6 +124,14 @@ const FEE = num("FEE", 0.005), SLIP = num("SLIP", 0.015);
 const REPORT_HOUR = num("REPORT_HOUR", 21);
 const HTTP_TIMEOUT_MS = num("HTTP_TIMEOUT_MS", 15000);
 const WATCHDOG_MIN = num("WATCHDOG_MIN", 10);
+
+// -- DAILY LIMIT + ACTIVE HOURS (defaults; the app settings stored in bot_learning key "settings" override them live) --
+const TZ_NAME = str("TZ_NAME", "Europe/Warsaw");  // time zone used for "today" and for the active hours
+const DAILY_BUDGET = num("DAILY_BUDGET", 0);      // max USD spent on NEW buys per day (0 = no limit)
+const ACTIVE_MODE = str("ACTIVE_MODE", "24/7");   // "24/7" = always | "hours" = only inside the window below
+const ACTIVE_START = num("ACTIVE_START", 8);      // window start hour (0-23, local time) - used when mode = hours
+const ACTIVE_HOURS = num("ACTIVE_HOURS", 12);     // window length in hours (1-24) - used when mode = hours
+const CFG_SEC = num("CFG_SEC", 60);               // how often the settings are re-read from the database
 // ========================================================================================
 
 const RULES = { STOP, ARM_X, TRAIL_DROP, TIME_STOP_H };
@@ -136,6 +146,48 @@ const fmt1 = v => (v === null || v === undefined || !isFinite(v) ? "n/a" : (+v).
 const pc = v => (v === null || v === undefined || !isFinite(v) ? "n/a" : (v >= 0 ? "+" : "") + (v * 100).toFixed(1) + "%");
 const tickerOf = p => (p.baseToken?.symbol || "?").toUpperCase();
 const slipRate = (usd, liq) => clamp(SLIP + (liq > 0 ? usd / liq : 0.1), SLIP, 0.20);
+// ---- settings from the app (sliders): daily spending limit and active hours ----
+const CFG = { budget: DAILY_BUDGET, mode: ACTIVE_MODE, start: ACTIVE_START, hours: ACTIVE_HOURS, at: 0, seen: "" };
+function localClock(ms = Date.now()) {              // local hour/minute/second in TZ_NAME
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: TZ_NAME, hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(ms));
+  const g = t => +(parts.find(p => p.type === t)?.value || 0);
+  return { h: g("hour") % 24, m: g("minute"), s: g("second") };
+}
+function localDayStartMs(ms = Date.now()) { const c = localClock(ms); return ms - ((c.h * 60 + c.m) * 60 + c.s) * 1000 - (ms % 1000); }
+function activeAt(cfg, hourFloat) {                 // pure: is the bot allowed to open new trades at this local hour?
+  if (cfg.mode !== "hours" || cfg.hours >= 24) return true;
+  const end = cfg.start + cfg.hours;
+  return end <= 24 ? hourFloat >= cfg.start && hourFloat < end : hourFloat >= cfg.start || hourFloat < end - 24;
+}
+function activeNow() { const c = localClock(); return activeAt(CFG, c.h + c.m / 60); }
+function cfgText() {
+  return `daily limit ${CFG.budget > 0 ? "$" + CFG.budget : "none"} | ${CFG.mode === "hours" && CFG.hours < 24 ? `active ${String(CFG.start).padStart(2, "0")}:00 for ${CFG.hours}h (${TZ_NAME})` : "active 24/7"}`;
+}
+function applyCfg(v) {                              // accepts the JSON saved by the app; ignores nonsense values
+  if (!v || typeof v !== "object") return;
+  const b = +(v.daily_budget_usd ?? v.daily_budget ?? v.budget);
+  if (isFinite(b) && b >= 0) CFG.budget = b;
+  const mode = String(v.mode ?? v.run_mode ?? "").toLowerCase();
+  if (["24/7", "24h", "always", "247", "full"].includes(mode)) CFG.mode = "24/7";
+  else if (["hours", "window", "custom"].includes(mode)) CFG.mode = "hours";
+  const st = +(v.start_hour ?? v.start), hr = +(v.hours ?? v.active_hours);
+  if (isFinite(st) && st >= 0 && st <= 23) CFG.start = Math.floor(st);
+  if (isFinite(hr) && hr >= 1 && hr <= 24) CFG.hours = hr;
+}
+async function cfgRefresh(force) {
+  if (!force && Date.now() - CFG.at < CFG_SEC * 1000) return;
+  CFG.at = Date.now();
+  try {
+    const v = await lsGet("settings");
+    if (v) applyCfg(v);
+  } catch (e) { log("settings read failed (keeping the last known settings):", e.message); }
+  const t = cfgText();
+  if (t !== CFG.seen) { CFG.seen = t; log("SETTINGS", t); }
+}
+function spentToday(S) {                            // USD spent on buys since local midnight (from the ledger)
+  const from = localDayStartMs();
+  return S.ledger.reduce((s, r) => (r.event_type === "TRADE_BUY" && +new Date(r.created_at) >= from ? s + Math.abs(+r.amount_usd || 0) : s), 0);
+}
 let step = "start";
 let USER = null;
 let pace = async () => {};                         // called between slow requests, runs the position check when it is due
@@ -420,7 +472,7 @@ function sizeUsd(risk) {                            // size by risk bands (SIZE_
 }
 function sizeFor(risk, liq, ctx, mult) {            // ctx.equity = CURRENT cash + open positions, so the % cap follows the account
   let usd = sizeUsd(risk) * mult;
-  usd = Math.min(usd, ctx.equity * MAX_POS_PCT, liq * MAX_LIQ_PCT, ctx.equity * MAX_EXPOSURE - ctx.invested, ctx.cash);
+  usd = Math.min(usd, ctx.equity * MAX_POS_PCT, liq * MAX_LIQ_PCT, ctx.equity * MAX_EXPOSURE - ctx.invested, ctx.cash, ctx.dailyLeft ?? Infinity);
   usd = Math.floor(usd * 100) / 100;
   return usd >= MIN_USD ? usd : 0;
 }
@@ -491,7 +543,7 @@ const openOf = pos => Object.entries(pos).filter(([, p]) => p.qty > 1e-8);
 function liveCtx(S) {
   const open = openOf(positions(S));
   const invested = open.reduce((s, [, p]) => s + p.cost, 0), c = cash(S);
-  return { equity: c + invested, invested, cash: c, freeSlots: MAX_OPEN - open.length };
+  return { equity: c + invested, invested, cash: c, freeSlots: MAX_OPEN - open.length, dailyLeft: CFG.budget > 0 ? Math.max(0, CFG.budget - spentToday(S)) : Infinity };
 }
 
 let _cycKey = null, _cycVal = null;
@@ -830,6 +882,7 @@ async function enter(S, e, ctx, usd, mult, how) {
 
 // ================================================================ SCAN: Scout -> filters -> RugCheck -> fake check -> risk -> gate -> executor
 async function scan(S, reload) {
+  await cfgRefresh(true);
   const cycles = cyc(S), bans = buildBans(S), lb = lossBans(cycles), pos = positions(S);
   const byMint = new Map(S.tokens.map(t => [t.mint_address, t]));
   const blocked = mint => {
@@ -900,11 +953,14 @@ async function scan(S, reload) {
   }
 
   step = "executor";
+  log("desk settings:", cfgText(), `| spent today $${spentToday(S).toFixed(2)}`, activeNow() ? "| ACTIVE" : "| OUTSIDE ACTIVE HOURS (no new entries, open positions are still managed)");
   let entered = 0;
   for (const e of eligible) {
     const ctx = liveCtx(S);
     let verdict = null, mult = 1;
-    if (ctx.freeSlots <= 0) verdict = "no free slot";
+    if (!activeNow()) verdict = "outside active hours";
+    else if (ctx.dailyLeft < MIN_USD) verdict = "daily spending limit reached";
+    else if (ctx.freeSlots <= 0) verdict = "no free slot";
     else if (GATE_MODE !== "off") {
       if (LEARN.gate.active) { if (!(e.prob !== null && e.prob >= LEARN.gate.T)) verdict = "model: P(win) below the validated threshold"; }
       else if (GATE_MODE === "strict") verdict = "strict: model not validated yet";
@@ -912,7 +968,7 @@ async function scan(S, reload) {
       else mult = EXPLORE_SIZE_MULT;
     }
     let usd = 0;
-    if (!verdict) { usd = sizeFor(e.risk, e.p.liquidity?.usd || 0, ctx, mult); if (!usd) verdict = "no cash, exposure or liquidity room"; }
+    if (!verdict) { usd = sizeFor(e.risk, e.p.liquidity?.usd || 0, ctx, mult); if (!usd) verdict = ctx.dailyLeft < Math.min(sizeUsd(e.risk) * mult, MIN_USD * 2) ? "daily spending limit reached" : "no cash, exposure or liquidity room"; }
     if (verdict) { tally("gate", verdict); rec(e.p, "pass", verdict, verdict, e.f); continue; }
     rec(e.p, "pass", "entered", "entered", e.f);
     await enter(S, e, ctx, usd, mult, LEARN.gate.active ? `validated model p(win) ${e.prob.toFixed(2)}` : GATE_MODE === "off" ? "no gate" : `explore mode (safest coins, x${mult} size)`);
@@ -1041,6 +1097,7 @@ async function report(S) {
     `DAILY REPORT ${dayStart.toISOString().slice(0, 10)}`,
     `entries today: ${buys} | closed today: ${td.n} (wins ${td.wins}, win rate ${td.win === null ? "n/a" : (td.win * 100).toFixed(0) + "%"}) | realized P&L today $${td.pnl.toFixed(2)}`,
     `open positions: ${mtm.count}, unrealized P&L $${(mtm.value - mtm.cost).toFixed(2)} | equity $${(cash(S) + mtm.value).toFixed(2)} (cash $${cash(S).toFixed(2)})`,
+    `spent on buys today $${spentToday(S).toFixed(2)}${CFG.budget > 0 ? " of $" + CFG.budget : " (no daily limit)"}`,
     `market mood: median 1h ${fmt1(MOOD.median)}%, ${(MOOD.breadth * 100).toFixed(0)}% of ${MOOD.n} active coins up`,
     ...statLines(S), ...LEARN.lines.map(l => "learn: " + l.slice(0, 300)),
   ];
@@ -1095,6 +1152,18 @@ async function selftest() {
   const losing = [1, 2, 3, 4].map(i => ({ pnl: -5, closedAt: new Date(Date.now() - i * 60e3) }));
   ok("pause after a losing streak", pauseLeftMin(losing) > 0 && pauseLeftMin([...losing.slice(0, 3), { pnl: 5, closedAt: new Date() }]) === 0);
   ok("exit categories", exitCategory("profit trail 4.5% below peak 1.2x") === "profit trail" && exitCategory("stop-loss at -20%") === "stop-loss");
+  const w = { mode: "hours", start: 8, hours: 12 }, wn = { mode: "hours", start: 22, hours: 6 };
+  ok("active hours: 8:00 for 12h = 8:00-19:59", activeAt(w, 8) && activeAt(w, 19.9) && !activeAt(w, 20) && !activeAt(w, 3));
+  ok("active hours wrap past midnight (22:00 for 6h)", activeAt(wn, 23) && activeAt(wn, 2) && !activeAt(wn, 4) && !activeAt(wn, 12));
+  ok("24/7 mode is always active", activeAt({ mode: "24/7", start: 8, hours: 2 }, 3) && activeAt({ mode: "hours", start: 8, hours: 24 }, 3));
+  ok("daily limit caps the position size", sizeFor(0, 1e7, { equity: 10000, invested: 0, cash: 10000, dailyLeft: 75 }, 1) === 75 && sizeFor(0, 1e7, { equity: 10000, invested: 0, cash: 10000, dailyLeft: 5 }, 1) === 0);
+  const keep = { ...CFG }; applyCfg({ daily_budget_usd: 250, mode: "hours", start_hour: 9, hours: 8 });
+  ok("settings JSON from the app is applied", CFG.budget === 250 && CFG.mode === "hours" && CFG.start === 9 && CFG.hours === 8);
+  applyCfg({ daily_budget_usd: -5, hours: 99, start_hour: 40 });
+  ok("nonsense settings are ignored", CFG.budget === 250 && CFG.hours === 8 && CFG.start === 9);
+  const sp = spentToday({ ledger: [{ event_type: "TRADE_BUY", amount_usd: 40, created_at: now() }, { event_type: "TRADE_BUY", amount_usd: 60, created_at: new Date(Date.now() - 3 * 864e5).toISOString() }, { event_type: "TRADE_SELL", amount_usd: 99, created_at: now() }] });
+  ok("spent today counts only today's buys", sp === 40 || sp === 0);
+  Object.assign(CFG, keep);
   console.log(bad ? `\n${bad} TEST(S) FAILED` : "\nALL TESTS PASSED");
   process.exit(bad ? 1 : 0);
 }
@@ -1105,12 +1174,13 @@ async function main() {
   step = "login";
   await login();
   step = "init";
+  await cfgRefresh(true);
   try { await obsInit(); await learnInit(); } catch (e) { OBS.ok = false; log("observations/learning init failed, running without learning:", e.message); }
   const minArg = process.argv.find(a => a.startsWith("--minutes="));
   const minutes = minArg ? +minArg.split("=")[1] : 0;
   const deadline = minutes > 0 ? Date.now() + minutes * 60e3 : Infinity;
-  log("bot v12 started (paper trading only) | mode", ONCE ? "once" : minutes ? minutes + " min loop" : "loop forever",
-    `| exits: stop -${Math.round((1 - STOP) * 100)}%, hold after +${Math.round((ARM_X - 1) * 100)}% and sell on a ${TRAIL_DROP}% fall from the peak | size: $${SIZE_PTS[0][1]} at risk 0 down to $${SIZE_PTS[SIZE_PTS.length - 1][1]} at risk 100 (bands), max ${MAX_POS_PCT * 100}% of equity per position, cut at risk ${RISK_CUT} | gate ${GATE_MODE}, explore size x${EXPLORE_SIZE_MULT}, target win rate ${WIN_TARGET * 100}% | learning ${OBS.ok && LEARN_ON ? "ON" : "OFF"} | poll ${POLL_SEC}s, scan ${SCAN_SEC}s`);
+  log("bot v12.1 started (paper trading only) | mode", ONCE ? "once" : minutes ? minutes + " min loop" : "loop forever",
+    `| exits: stop -${Math.round((1 - STOP) * 100)}%, hold after +${Math.round((ARM_X - 1) * 100)}% and sell on a ${TRAIL_DROP}% fall from the peak | size: $${SIZE_PTS[0][1]} at risk 0 down to $${SIZE_PTS[SIZE_PTS.length - 1][1]} at risk 100 (bands), max ${MAX_POS_PCT * 100}% of equity per position, cut at risk ${RISK_CUT} | gate ${GATE_MODE}, explore size x${EXPLORE_SIZE_MULT}, target win rate ${WIN_TARGET * 100}% | ${cfgText()} | learning ${OBS.ok && LEARN_ON ? "ON" : "OFF"} | poll ${POLL_SEC}s, scan ${SCAN_SEC}s`);
 
   let S = null, lastLoad = 0, lastScan = 0, lastTick = 0, lastFollow = 0, lastPersist = Date.now(), lastLearn = 0, beat = Date.now(), busy = false;
   let lastReportDay = new Date().getUTCHours() >= REPORT_HOUR ? new Date().toISOString().slice(0, 10) : "";
@@ -1145,6 +1215,7 @@ async function main() {
   while (Date.now() < deadline) {
     try {
       beat = Date.now();
+      await cfgRefresh(false);
       if (!S || Date.now() - lastLoad > 5 * 60e3) await reload();
       lastTick = Date.now(); await runManage();
       if (Date.now() - lastScan > SCAN_SEC * 1000 && Date.now() < deadline - 90e3) {
